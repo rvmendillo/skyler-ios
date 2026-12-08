@@ -2,6 +2,7 @@ import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
 import WebKit
+import Security
 
 @main
 struct ReyScrapeApp: App {
@@ -252,6 +253,9 @@ final class SearchStore: ObservableObject {
     @Published var sortHighConfidenceFirst = true
     @Published var authorizedImportConfirmed = false
     @Published var imports: [ImportedEvidence] = []
+    /// Optional keys, kept in the Keychain on this device only.
+    @Published var gitlabToken = SecretStore.read("gitlab.token") { didSet { SecretStore.write("gitlab.token", gitlabToken) } }
+    @Published var braveAPIKey = SecretStore.read("brave.apiKey") { didSet { SecretStore.write("brave.apiKey", braveAPIKey) } }
 
     private var searchTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
@@ -353,45 +357,80 @@ final class SearchStore: ObservableObject {
         }
     }
 
+    private enum SourceOutcome {
+        case results([SearchResult])
+        case profiles([PublicProfile])
+        case failed(state: String, detail: String)
+        case cancelled
+    }
+
+    private func runSource(_ source: SourceKind, name: String) async -> SourceOutcome {
+        do {
+            if source.isWebEngine {
+                return .results(try await searchEngine(source, name: name, limit: depth.engineLimit))
+            }
+            switch source {
+            case .github: return .profiles(try await searchGitHub(name: name, limit: depth.githubLimit))
+            case .gitlab: return .profiles(try await searchGitLab(name: name, limit: depth.apiLimit))
+            case .stackoverflow: return .profiles(try await searchStackOverflow(name: name, limit: depth.apiLimit))
+            case .wikidata: return .profiles(try await searchWikidata(name: name, limit: depth.wikidataLimit))
+            case .wikipedia: return .profiles(try await searchWikipedia(name: name, limit: depth.apiLimit))
+            case .orcid: return .profiles(try await searchORCID(name: name, limit: depth.apiLimit))
+            case .openalex: return .profiles(try await searchOpenAlex(name: name, limit: depth.apiLimit))
+            case .semanticScholar: return .profiles(try await searchSemanticScholar(name: name, limit: depth.apiLimit))
+            case .crossref: return .profiles(try await searchCrossref(name: name, limit: depth.apiLimit))
+            case .arxiv: return .profiles(try await searchArxiv(name: name, limit: depth.apiLimit))
+            case .internetArchive: return .profiles(try await searchInternetArchive(name: name, limit: depth.apiLimit))
+            case .openLibrary: return .profiles(try await searchOpenLibrary(name: name, limit: depth.apiLimit))
+            default: return .profiles([])
+            }
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as SearchNetworkError {
+            switch error {
+            case .needsKey: return .failed(state: "Needs key", detail: friendly(error))
+            case .blocked, .challenged: return .failed(state: "Blocked", detail: friendly(error))
+            case .http: return .failed(state: "Paused", detail: friendly(error))
+            }
+        } catch {
+            if (error as? URLError)?.code == .cancelled { return .cancelled }
+            return .failed(state: "Paused", detail: friendly(error))
+        }
+    }
+
     private func runSearch(name: String) async {
         let active = SourceKind.allCases.filter { enabledSources.contains($0) && (depth == .max || $0.quickEligible) }
         var completed = 0
+        for source in active { updateStatus(source, state: "Searching", count: 0, detail: "") }
 
-        for source in active {
-            if Task.isCancelled { break }
-            updateStatus(source, state: "Searching", count: 0, detail: "")
-            do {
-                if source.isWebEngine {
-                    let found = try await searchEngine(source, name: name, limit: depth.engineLimit)
-                    searchResults.append(contentsOf: found)
-                    updateStatus(source, state: "Done", count: found.count, detail: "Search-result URLs collected")
-                } else {
-                    let found: [PublicProfile]
-                    switch source {
-                    case .github: found = try await searchGitHub(name: name, limit: depth.githubLimit)
-                    case .gitlab: found = try await searchGitLab(name: name, limit: depth.apiLimit)
-                    case .stackoverflow: found = try await searchStackOverflow(name: name, limit: depth.apiLimit)
-                    case .wikidata: found = try await searchWikidata(name: name, limit: depth.wikidataLimit)
-                    case .wikipedia: found = try await searchWikipedia(name: name, limit: depth.apiLimit)
-                    case .orcid: found = try await searchORCID(name: name, limit: depth.apiLimit)
-                    case .openalex: found = try await searchOpenAlex(name: name, limit: depth.apiLimit)
-                    case .semanticScholar: found = try await searchSemanticScholar(name: name, limit: depth.apiLimit)
-                    case .crossref: found = try await searchCrossref(name: name, limit: depth.apiLimit)
-                    case .arxiv: found = try await searchArxiv(name: name, limit: depth.apiLimit)
-                    case .internetArchive: found = try await searchInternetArchive(name: name, limit: depth.apiLimit)
-                    case .openLibrary: found = try await searchOpenLibrary(name: name, limit: depth.apiLimit)
-                    default: found = []
-                    }
-                    profiles.append(contentsOf: found)
-                    updateStatus(source, state: "Done", count: found.count, detail: "Public records collected")
+        // Sources run side by side; each one's requests stay sequential, so no
+        // provider sees more than one request at a time from ReyScrape.
+        await withTaskGroup(of: (SourceKind, SourceOutcome, TimeInterval).self) { group in
+            for source in active {
+                group.addTask { [weak self] in
+                    let started = Date()
+                    guard let self else { return (source, .cancelled, 0) }
+                    let outcome = await self.runSource(source, name: name)
+                    return (source, outcome, Date().timeIntervalSince(started))
                 }
-            } catch is CancellationError {
-                break
-            } catch {
-                updateStatus(source, state: "Paused", count: 0, detail: friendly(error))
             }
-            completed += 1
-            progress = active.isEmpty ? 0 : (Double(completed) / Double(active.count)) * (fetchPublicProfilePages ? 0.72 : 1.0)
+            for await (source, outcome, seconds) in group {
+                let timing = String(format: " · %.1fs", seconds)
+                switch outcome {
+                case .results(let found):
+                    searchResults.append(contentsOf: found)
+                    updateStatus(source, state: "Done", count: found.count, detail: "Search-result URLs collected" + timing)
+                case .profiles(let found):
+                    profiles.append(contentsOf: found)
+                    updateStatus(source, state: "Done", count: found.count, detail: "Public records collected" + timing)
+                case .failed(let state, let detail):
+                    updateStatus(source, state: state, count: 0, detail: detail)
+                case .cancelled:
+                    updateStatus(source, state: "Stopped", count: 0, detail: "")
+                }
+                completed += 1
+                progress = active.isEmpty ? 0 : (Double(completed) / Double(active.count)) * (fetchPublicProfilePages ? 0.72 : 1.0)
+            }
         }
 
         if !Task.isCancelled, fetchPublicProfilePages {
@@ -446,7 +485,7 @@ final class SearchStore: ObservableObject {
         let url = URL(string: "https://api.github.com/search/users?q=\(q)&per_page=\(min(limit, 30))")!
         var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        request.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(request)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let items = object["items"] as? [[String: Any]] else { return [] }
 
@@ -457,7 +496,7 @@ final class SearchStore: ObservableObject {
             let detailURL = URL(string: "https://api.github.com/users/\(login)")!
             var detailReq = URLRequest(url: detailURL)
             detailReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            detailReq.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+            detailReq.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
             guard let detailData = try? await fetch(detailReq), let detail = try? JSONSerialization.jsonObject(with: detailData) as? [String: Any] else { continue }
             let publishedName = clean(detail["name"] as? String) ?? login
             guard namesLikelyMatch(search: name, candidate: publishedName) else { continue }
@@ -468,7 +507,7 @@ final class SearchStore: ObservableObject {
             let reposURL = URL(string: "https://api.github.com/users/\(login)/repos?sort=updated&per_page=\(depth == .quick ? 3 : 10)")!
             var repoReq = URLRequest(url: reposURL)
             repoReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            repoReq.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+            repoReq.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
             if let repoData = try? await fetch(repoReq), let repos = try? JSONSerialization.jsonObject(with: repoData) as? [[String: Any]] {
                 work = repos.compactMap { clean($0["name"] as? String) }.filter { !$0.isEmpty }
             }
@@ -481,7 +520,7 @@ final class SearchStore: ObservableObject {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=\(q)&language=en&format=json&limit=\(min(limit, 50))")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let items = obj["search"] as? [[String: Any]] else { return [] }
         return items.prefix(limit).compactMap { item in
@@ -495,9 +534,13 @@ final class SearchStore: ObservableObject {
 
     private func searchGitLab(name: String, limit: Int) async throws -> [PublicProfile] {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
+        // GitLab.com requires sign-in for user search; the user supplies their own token.
+        let token = gitlabToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { throw SearchNetworkError.needsKey("GitLab user search needs a personal access token (read_user). Add one in Settings.") }
         let url = URL(string: "https://gitlab.com/api/v4/users?search=\(q)&per_page=\(min(limit, 20))")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(token, forHTTPHeaderField: "PRIVATE-TOKEN")
         let data = try await fetch(req)
         guard let items = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
         return items.prefix(limit).compactMap { item in
@@ -515,7 +558,7 @@ final class SearchStore: ObservableObject {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://api.stackexchange.com/2.3/users?pagesize=\(min(limit, 20))&order=desc&sort=reputation&inname=\(q)&site=stackoverflow")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let items = obj["items"] as? [[String: Any]] else { return [] }
         return items.prefix(limit).compactMap { item in
@@ -531,7 +574,7 @@ final class SearchStore: ObservableObject {
         let q = ("\"" + name + "\"").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=\(q)&srlimit=\(min(limit, 20))&format=json&utf8=1")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let query = obj["query"] as? [String: Any], let items = query["search"] as? [[String: Any]] else { return [] }
         return items.prefix(limit).compactMap { item in
@@ -549,7 +592,7 @@ final class SearchStore: ObservableObject {
         let url = URL(string: "https://pub.orcid.org/v3.0/expanded-search/?q=\(q)&rows=\(min(limit, 20))")!
         var req = URLRequest(url: url)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         let items = (obj["expanded-result"] as? [[String: Any]]) ?? (obj["result"] as? [[String: Any]]) ?? []
@@ -569,7 +612,7 @@ final class SearchStore: ObservableObject {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://api.openalex.org/authors?search=\(q)&per-page=\(min(limit, 20))")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let items = obj["results"] as? [[String: Any]] else { return [] }
         return items.prefix(limit).compactMap { item in
@@ -588,7 +631,7 @@ final class SearchStore: ObservableObject {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://api.semanticscholar.org/graph/v1/author/search?query=\(q)&limit=\(min(limit, 20))&fields=name,affiliations,paperCount,url")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let items = obj["data"] as? [[String: Any]] else { return [] }
         return items.prefix(limit).compactMap { item in
@@ -605,7 +648,7 @@ final class SearchStore: ObservableObject {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://api.crossref.org/works?query.author=\(q)&rows=\(min(limit, 20))&select=DOI,title,author,URL,publisher")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let message = obj["message"] as? [String: Any], let items = message["items"] as? [[String: Any]] else { return [] }
         var output: [PublicProfile] = []
@@ -629,7 +672,7 @@ final class SearchStore: ObservableObject {
         let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         let url = URL(string: "https://export.arxiv.org/api/query?search_query=\(q)&start=0&max_results=\(min(limit, 20))")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let xml = String(data: data, encoding: .utf8) else { return [] }
         let entries = matches(xml, pattern: #"(?is)<entry>(.*?)</entry>"#, group: 1)
@@ -649,7 +692,7 @@ final class SearchStore: ObservableObject {
         let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         let url = URL(string: "https://archive.org/advancedsearch.php?q=\(q)&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&rows=\(min(limit, 20))&page=1&output=json")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let response = obj["response"] as? [String: Any], let docs = response["docs"] as? [[String: Any]] else { return [] }
         return docs.prefix(limit).compactMap { doc in
@@ -666,7 +709,7 @@ final class SearchStore: ObservableObject {
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         let url = URL(string: "https://openlibrary.org/search/authors.json?q=\(q)&limit=\(min(limit, 20))")!
         var req = URLRequest(url: url)
-        req.setValue("ReyScrape/3.1 public-research", forHTTPHeaderField: "User-Agent")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
         let data = try await fetch(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], let docs = obj["docs"] as? [[String: Any]] else { return [] }
         return docs.prefix(limit).compactMap { doc in
@@ -685,8 +728,17 @@ final class SearchStore: ObservableObject {
         let variants = searchQueryVariants(name: name)
         var all: [SearchResult] = []
         var nextRank = 1
+        let braveKey = braveAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         for query in variants.prefix(depth.queryVariantLimit) {
             if Task.isCancelled { throw CancellationError() }
+            if source == .brave, !braveKey.isEmpty {
+                for item in try await searchBraveAPI(query: query, key: braveKey, count: limit) where safeResultURL(item.url) {
+                    all.append(SearchResult(source: source, title: item.title, url: item.url, snippet: item.snippet, rank: nextRank, collectedAt: item.collectedAt, identityScore: resultIdentityScore(item, searchedName: name)))
+                    nextRank += 1
+                }
+                if all.count >= limit { break }
+                continue
+            }
             let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
             let url: URL
             switch source {
@@ -711,6 +763,8 @@ final class SearchStore: ObservableObject {
             case .brave, .yahoo, .mojeek: parsed = parseGenericSearch(html, source: source)
             default: parsed = []
             }
+            // A bot check is reported as such; ReyScrape does not try to get past it.
+            if parsed.isEmpty, looksLikeChallenge(html) { throw SearchNetworkError.challenged(source.rawValue) }
             for item in parsed where safeResultURL(item.url) {
                 all.append(SearchResult(source: source, title: item.title, url: item.url, snippet: item.snippet, rank: nextRank, collectedAt: item.collectedAt, identityScore: resultIdentityScore(item, searchedName: name)))
                 nextRank += 1
@@ -719,6 +773,25 @@ final class SearchStore: ObservableObject {
             if all.count >= limit { break }
         }
         return Array(dedupeResults(all).prefix(limit))
+    }
+
+    /// Brave Search API (official, user-supplied key). https://api.search.brave.com
+    private func searchBraveAPI(query: String, key: String, count: Int) async throws -> [SearchResult] {
+        var components = URLComponents(string: "https://api.search.brave.com/res/v1/web/search")!
+        components.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "count", value: String(min(max(count, 1), 20)))]
+        var req = URLRequest(url: components.url!)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(key, forHTTPHeaderField: "X-Subscription-Token")
+        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
+        let data = try await fetch(req)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let web = obj["web"] as? [String: Any], let items = web["results"] as? [[String: Any]] else { return [] }
+        return items.enumerated().compactMap { index, item in
+            guard let url = item["url"] as? String else { return nil }
+            let title = stripTags(decodeEntities(item["title"] as? String ?? hostTitle(url)))
+            let snippet = scrubProfessionalText(item["description"] as? String ?? "Brave Search API result")
+            return SearchResult(source: .brave, title: title, url: url, snippet: snippet, rank: index + 1)
+        }
     }
 
     private func searchQueryVariants(name: String) -> [String] {
@@ -770,8 +843,17 @@ final class SearchStore: ObservableObject {
 
     private func fetch(_ request: URLRequest) async throws -> Data {
         if Task.isCancelled { throw CancellationError() }
-        let (data, response) = try await session.data(for: request)
+        var (data, response) = try await session.data(for: request)
         if Task.isCancelled { throw CancellationError() }
+        // Rate limited: honour a short Retry-After once, then report it.
+        if let first = response as? HTTPURLResponse, [429, 503].contains(first.statusCode) {
+            let wait = Double(first.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 2
+            if wait <= 8 {
+                try await Task.sleep(for: .seconds(max(wait, 1)))
+                (data, response) = try await session.data(for: request)
+                if Task.isCancelled { throw CancellationError() }
+            }
+        }
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200...299).contains(http.statusCode) else {
             if [401, 403, 429].contains(http.statusCode) { throw SearchNetworkError.blocked(http.statusCode) }
@@ -1220,7 +1302,7 @@ struct SearchScreen: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("UNIFIED RESEARCH STUDIO").font(.caption.bold()).tracking(1.5).foregroundStyle(.indigo)
             Text("One name. Many public sources. One evidence report.").font(.title2.bold())
-            Text("3.2 combines public-source intelligence with the original visual WebScraper engine, so discovery and structured extraction live in one app.").font(.subheadline).foregroundStyle(.secondary)
+            Text("3.3 combines public-source intelligence with the original visual WebScraper engine, so discovery and structured extraction live in one app.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
@@ -1388,6 +1470,8 @@ struct SearchScreen: View {
     private func statusIcon(_ state: String) -> String {
         if state == "Done" { return "checkmark.circle.fill" }
         if state == "Paused" { return "exclamationmark.triangle.fill" }
+        if state == "Blocked" { return "hand.raised.fill" }
+        if state == "Needs key" { return "key.fill" }
         if state == "Stopped" { return "stop.circle.fill" }
         if state == "Off" || state == "Max only" { return "minus.circle" }
         if state == "Searching" || state == "Reading pages" { return "arrow.triangle.2.circlepath" }
@@ -1397,6 +1481,8 @@ struct SearchScreen: View {
     private func statusColor(_ state: String) -> Color {
         if state == "Done" { return .green }
         if state == "Paused" { return .orange }
+        if state == "Blocked" { return .red.opacity(0.8) }
+        if state == "Needs key" { return .yellow }
         if state == "Stopped" { return .red }
         return .secondary
     }
@@ -1521,14 +1607,25 @@ struct SettingsScreen: View {
                     Stepper("Default max pages: \(scraperStore.defaultMaxPages)", value: $scraperStore.defaultMaxPages, in: 1...10)
                     Text("The browser uses an ephemeral data store. Visual picking and extraction run locally inside the loaded page. Multi-page static extraction uses normal HTTP requests and stops on blocks or challenges.").font(.caption).foregroundStyle(.secondary)
                 }
+                Section {
+                    SecureField("GitLab personal access token", text: $store.gitlabToken)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("Brave Search API key", text: $store.braveAPIKey)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                } header: {
+                    Text("Optional API keys")
+                } footer: {
+                    Text("Stored in the Keychain on this device only and sent only to that provider. GitLab user search needs a token with read_user. With a Brave key, Brave results come from the official Search API instead of the web page.")
+                }
                 Section("Network behavior") {
-                    LabeledContent("API keys", value: "None required")
+                    LabeledContent("API keys", value: (store.gitlabToken.isEmpty && store.braveAPIKey.isEmpty) ? "Optional, none set" : "Set in Keychain")
+                    LabeledContent("Rate limits", value: "Retry once, then report")
                     LabeledContent("Cookies", value: "Ephemeral")
                     LabeledContent("Bypass controls", value: "Never")
                     Text("All provider automation is best-effort. A provider can rate-limit, change its HTML/API, return a challenge or block the request; ReyScrape marks that source paused rather than evading it.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("About") {
-                    LabeledContent("Version", value: "3.2 Unified Web")
+                    LabeledContent("Version", value: "3.3 Unified Web")
                     LabeledContent("Sources", value: "\(SourceKind.allCases.count)")
                     Text("ReyScrape is a local research and evidence-compilation tool. Public search results and source-provided claims can be incomplete, stale or belong to different people with the same name.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -2044,6 +2141,21 @@ struct WebScraperView: UIViewRepresentable {
     }
 }
 
+/// Filters understood by scraper.js 3.3, appended to a column's selector.
+let scraperFilterPresets: [(String, String)] = [
+    ("Number (1,240.50 → 1240.5)", "number"),
+    ("Date (→ YYYY-MM-DD)", "date"),
+    ("Attribute…", "attr:data-id"),
+    ("Regex capture…", "regex:(\\d+)"),
+    ("Replace…", "replace:pattern=>text"),
+    ("Count matches", "count"),
+    ("Lowercase", "lower"),
+    ("Uppercase", "upper"),
+    ("Absolute URL", "url"),
+    ("Default if empty…", "default:n/a"),
+    ("Max length…", "max:140")
+]
+
 struct WebScraperScreen: View {
     @ObservedObject var store: WebScraperStore
 
@@ -2153,8 +2265,16 @@ struct WebScraperScreen: View {
                     DisclosureGroup {
                         VStack(alignment: .leading, spacing: 9) {
                             TextField("Column name", text: $field.name).textFieldStyle(.roundedBorder)
-                            TextField("CSS selector", text: $field.selector)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+                            HStack {
+                                TextField("CSS selector", text: $field.selector)
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+                                Menu {
+                                    ForEach(scraperFilterPresets, id: \.0) { preset in
+                                        Button(preset.0) { field.selector += " | " + preset.1 }
+                                    }
+                                } label: { Image(systemName: "line.3.horizontal.decrease.circle") }
+                                .accessibilityLabel("Add filter")
+                            }
                             Picker("Value", selection: $field.kind) {
                                 ForEach(ScrapeFieldKind.allCases) { kind in Text(kind.rawValue).tag(kind) }
                             }
@@ -2261,11 +2381,46 @@ private func jsJSONString(_ value: String) -> String {
 enum SearchNetworkError: LocalizedError {
     case http(Int)
     case blocked(Int)
+    case challenged(String)
+    case needsKey(String)
     var errorDescription: String? {
         switch self {
         case .http(let code): return "HTTP \(code)"
-        case .blocked(let code): return "Provider returned HTTP \(code); access may be rate-limited or challenged."
+        case .blocked(429): return "Rate-limited by the provider (HTTP 429). Try again later."
+        case .blocked(let code): return "Provider refused the request (HTTP \(code))."
+        case .challenged(let name): return "\(name) answered with a bot check. ReyScrape does not bypass it."
+        case .needsKey(let message): return message
         }
+    }
+}
+
+/// Identifies ReyScrape to public APIs, with a contact link as Wikimedia and others ask.
+let apiUserAgent = "ReyScrape/3.3 (+https://github.com/rvmendillo/skyler-ios; public-research)"
+
+private func looksLikeChallenge(_ html: String) -> Bool {
+    let sample = String(html.prefix(200_000)).lowercased()
+    let markers = ["unusual traffic", "are you a robot", "verify you are human", "checking your browser", "challenge-form", "cf-turnstile", "g-recaptcha", "h-captcha", "/captcha/", "sliderchallenge", "captcha_id", "having trouble accessing google", "anomaly-modal", "enablejs"]
+    return markers.contains { sample.contains($0) }
+}
+
+/// Small Keychain wrapper for optional provider keys (this device only).
+enum SecretStore {
+    private static let service = "com.rvmendillo.reyscrape"
+    static func read(_ account: String) -> String {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+    static func write(_ account: String, _ value: String) {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        SecItemDelete(base as CFDictionary)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var add = base
+        add[kSecValueData as String] = Data(trimmed.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
     }
 }
 
