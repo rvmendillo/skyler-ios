@@ -2,6 +2,9 @@ import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
 import WebKit
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 
 @main
 struct ReyScrapeApp: App {
@@ -1253,7 +1256,7 @@ struct SearchScreen: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("UNIFIED RESEARCH STUDIO").font(.caption.bold()).tracking(1.5).foregroundStyle(.indigo)
             Text("One name. Many public sources. One evidence report.").font(.title2.bold())
-            Text("3.3 combines public-source intelligence with the original visual WebScraper engine, so discovery and structured extraction live in one app.").font(.subheadline).foregroundStyle(.secondary)
+            Text("3.4 combines public-source intelligence with the original visual WebScraper engine, so discovery and structured extraction live in one app.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
@@ -1567,7 +1570,7 @@ struct SettingsScreen: View {
                     Text("All provider automation is best-effort. A provider can rate-limit, change its HTML/API, return a challenge or block the request; ReyScrape marks that source paused rather than evading it.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("About") {
-                    LabeledContent("Version", value: "3.3 Unified Web")
+                    LabeledContent("Version", value: "3.4 Unified Web · AI")
                     LabeledContent("Sources", value: "\(SourceKind.allCases.count)")
                     Text("ReyScrape is a local research and evidence-compilation tool. Public search results and source-provided claims can be incomplete, stale or belong to different people with the same name.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -1665,6 +1668,9 @@ final class WebScraperStore: ObservableObject {
         didSet { UserDefaults.standard.set(defaultMaxPages, forKey: defaultPagesKey) }
     }
     @Published var fieldInspection: [String: Int] = [:]
+    @Published var aiRequest = ""
+    @Published var aiWorking = false
+    var aiAvailability: (available: Bool, reason: String) { OnDeviceAI.availability }
 
     weak var webView: WKWebView?
     private var pendingURL: URL?
@@ -1861,6 +1867,63 @@ final class WebScraperStore: ObservableObject {
             } catch {
                 lastError = "Extraction failed: \(friendly(error))"
                 status = "Extraction stopped"
+            }
+        }
+    }
+
+    /// AI pick columns: the on-device model maps the user's request onto the
+    /// candidate columns scraper.js found; the regular engine then extracts
+    /// every row and page, so values come from the page, not from the model.
+    func aiPickColumns() {
+        guard let webView else { return }
+        let request = aiRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty else { lastError = "Describe what to extract, e.g. “product name, price, rating”."; return }
+        aiWorking = true
+        status = "On-device AI is choosing columns…"
+        Task {
+            defer { aiWorking = false }
+            do {
+                let raw = try await evalJSON(webView, expression: "ReyScrape.aiContext()")
+                let context = try JSONDecoder().decode(AIPageContext.self, from: raw)
+                guard !context.lists.isEmpty else { throw WebScraperError.message("No repeated content found on this page. Try “AI read page”.") }
+                let plan = try await OnDeviceAI.planColumns(request: request, context: context)
+                rowSelector = plan.rowSelector
+                fields = plan.fields
+                status = "AI chose \(plan.fields.count) column\(plan.fields.count == 1 ? "" : "s"); extracting…"
+                inspect()
+                extract()
+            } catch {
+                lastError = "AI extraction failed: \(friendly(error))"
+                status = "AI extraction stopped"
+            }
+        }
+    }
+
+    /// AI read page: for pages without repeated structure, the on-device model
+    /// reads the visible text and returns a small table. Check values against the page.
+    func aiReadPage() {
+        guard let webView else { return }
+        let request = aiRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty else { lastError = "Describe what to extract, e.g. “speakers and their talk titles”."; return }
+        aiWorking = true
+        status = "On-device AI is reading the page…"
+        Task {
+            defer { aiWorking = false }
+            do {
+                guard let text = try await eval(webView, script: "ReyScrape.aiPageText(6000)") as? String, !text.isEmpty else {
+                    throw WebScraperError.message("Could not read the page text.")
+                }
+                let table = try await OnDeviceAI.readTable(request: request, pageText: text)
+                guard !table.rows.isEmpty else { throw WebScraperError.message("The model found nothing matching that request on this page.") }
+                let title = (try? await eval(webView, script: "document.title")) as? String ?? currentTitle
+                let dataset = ScrapeDataset(title: "AI · " + (title.isEmpty ? "Web page" : title), sourceURL: webView.url?.absoluteString ?? address, columns: table.columns, rows: table.rows, pageCount: 1, truncated: false)
+                datasets.insert(dataset, at: 0)
+                datasets = Array(datasets.prefix(20))
+                saveDatasets()
+                status = "AI read \(table.rows.count) row\(table.rows.count == 1 ? "" : "s") from the page text"
+            } catch {
+                lastError = "AI reading failed: \(friendly(error))"
+                status = "AI reading stopped"
             }
         }
     }
@@ -2108,6 +2171,7 @@ struct WebScraperScreen: View {
                     addressBar
                     browserCard
                     quickTools
+                    aiCard
                     selectorCard
                     fieldsCard
                     recipesCard
@@ -2183,6 +2247,30 @@ struct WebScraperScreen: View {
                 }
             }.frame(maxWidth: .infinity)
         } label: { Label("Visual extraction", systemImage: "viewfinder") }
+    }
+
+    private var aiCard: some View {
+        let availability = store.aiAvailability
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("What to extract, e.g. name, price, rating", text: $store.aiRequest, axis: .vertical)
+                    .lineLimit(1...3).textFieldStyle(.roundedBorder)
+                    .disabled(!availability.available || store.aiWorking)
+                HStack {
+                    Button { store.aiPickColumns() } label: { Label("AI pick columns", systemImage: "sparkles") }
+                        .buttonStyle(.borderedProminent)
+                    Button { store.aiReadPage() } label: { Label("AI read page", systemImage: "doc.text.magnifyingglass") }
+                        .buttonStyle(.bordered)
+                    if store.aiWorking { ProgressView().padding(.leading, 4) }
+                }
+                .font(.caption.bold())
+                .disabled(!availability.available || store.aiWorking || store.loading)
+                Text(availability.available
+                     ? "Runs on this device with Apple Intelligence. No API key, nothing sent to a server. “Pick columns” uses the model only to choose columns; values come from the page. “Read page” values come from the model; check them."
+                     : availability.reason)
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        } label: { Label("AI scraping", systemImage: "sparkles") }
     }
 
     private var selectorCard: some View {
@@ -2514,4 +2602,173 @@ private func esc(_ value: String) -> String {
         .replacingOccurrences(of: "<", with: "&lt;")
         .replacingOccurrences(of: ">", with: "&gt;")
         .replacingOccurrences(of: "\"", with: "&quot;")
+}
+
+
+// MARK: - On-device AI scraping (Apple Foundation Models, no API keys)
+
+struct AIPageContext: Decodable {
+    struct Field: Decodable {
+        var name: String
+        var selector: String
+        var kind: String
+        var attribute: String?
+        var multiple: Bool?
+        var samples: [String]
+    }
+    struct List: Decodable {
+        var rowSelector: String
+        var count: Int
+        var fields: [Field]
+    }
+    var title: String
+    var url: String
+    var lists: [List]
+}
+
+struct AIColumnPlanResult {
+    var rowSelector: String
+    var fields: [ScrapeField]
+}
+
+struct AITableResult {
+    var columns: [String]
+    var rows: [[String]]
+}
+
+#if canImport(FoundationModels)
+@available(iOS 26.0, *)
+@Generable
+struct AIColumnChoice {
+    @Guide(description: "Column name for the value the user asked for, short, in Title Case")
+    var name: String
+    @Guide(description: "Number of the candidate column (as listed) that holds this value")
+    var candidate: Int
+    @Guide(description: "Cleanup for the value: none, number, date, lower or upper")
+    var filter: String
+}
+
+@available(iOS 26.0, *)
+@Generable
+struct AIScrapePlan {
+    @Guide(description: "Number of the list (as listed) whose items the user wants")
+    var list: Int
+    @Guide(description: "The columns the user asked for, in the order they asked, at most 12")
+    var columns: [AIColumnChoice]
+}
+
+@available(iOS 26.0, *)
+@Generable
+struct AIRowValues {
+    @Guide(description: "One value per column, in column order, copied from the page text; empty if absent")
+    var values: [String]
+}
+
+@available(iOS 26.0, *)
+@Generable
+struct AIPageTable {
+    @Guide(description: "Column names for what the user asked for, at most 8")
+    var columns: [String]
+    @Guide(description: "One row per item found in the page text, at most 40")
+    var rows: [AIRowValues]
+}
+#endif
+
+enum OnDeviceAI {
+    static var availability: (available: Bool, reason: String) {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *) {
+            switch SystemLanguageModel.default.availability {
+            case .available:
+                return (true, "")
+            case .unavailable(let reason):
+                switch reason {
+                case .deviceNotEligible: return (false, "AI scraping needs a device that supports Apple Intelligence.")
+                case .appleIntelligenceNotEnabled: return (false, "Turn on Apple Intelligence in Settings to use AI scraping.")
+                case .modelNotReady: return (false, "The on-device model is still downloading. Try again later.")
+                @unknown default: return (false, "The on-device model is not available right now.")
+                }
+            }
+        }
+        #endif
+        return (false, "AI scraping needs iOS 26 with Apple Intelligence.")
+    }
+
+    static let filters: Set<String> = ["number", "date", "lower", "upper"]
+
+    static func planColumns(request: String, context: AIPageContext) async throws -> AIColumnPlanResult {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *) {
+            var outline = "Page: \(context.title)\n"
+            for (listIndex, list) in context.lists.prefix(4).enumerated() {
+                outline += "List \(listIndex) (\(list.count) items):\n"
+                for (fieldIndex, field) in list.fields.prefix(16).enumerated() {
+                    let samples = field.samples.prefix(3).map { "\"\($0)\"" }.joined(separator: ", ")
+                    outline += "  \(fieldIndex). \(field.name) [\(field.kind)]: \(samples)\n"
+                }
+            }
+            let session = LanguageModelSession(instructions: "You map a user's data request onto columns that a web scraper already found on a page. Choose the one list whose items the user wants, then for each thing the user asked for choose the candidate column whose sample values match it. Use only candidates that exist. Skip anything with no matching candidate.")
+            let response = try await session.respond(to: "User wants: \(request)\n\n\(outline)", generating: AIScrapePlan.self)
+            let plan = response.content
+            guard context.lists.indices.contains(plan.list) else { throw WebScraperAIError.noMatch }
+            let list = context.lists[plan.list]
+            var used = Set<String>()
+            var fields: [ScrapeField] = []
+            for choice in plan.columns.prefix(12) where list.fields.indices.contains(choice.candidate) {
+                let candidate = list.fields[choice.candidate]
+                var name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if name.isEmpty { name = candidate.name }
+                var unique = name
+                var n = 2
+                while used.contains(unique) { unique = "\(name) \(n)"; n += 1 }
+                used.insert(unique)
+                let filter = choice.filter.lowercased().trimmingCharacters(in: .whitespaces)
+                let selector = filters.contains(filter) && candidate.kind == "text" ? candidate.selector + " | " + filter : candidate.selector
+                let kind = ScrapeFieldKind(rawValue: candidate.kind.capitalized) ?? .text
+                fields.append(ScrapeField(name: unique, selector: selector, kind: kind, attribute: candidate.attribute ?? "", multiple: candidate.multiple ?? false))
+            }
+            guard !fields.isEmpty else { throw WebScraperAIError.noMatch }
+            return AIColumnPlanResult(rowSelector: list.rowSelector, fields: fields)
+        }
+        #endif
+        throw WebScraperAIError.unavailable(availability.reason)
+    }
+
+    static func readTable(request: String, pageText: String) async throws -> AITableResult {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *) {
+            let session = LanguageModelSession(instructions: "You extract a table from web page text. Copy values exactly as written in the text. Never invent values; leave a cell empty when the text does not say. Do not include email addresses, phone numbers or home addresses.")
+            let response = try await session.respond(to: "Extract: \(request)\n\nPage text:\n\(pageText)", generating: AIPageTable.self)
+            let table = response.content
+            let columns = table.columns.prefix(8).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !columns.isEmpty else { throw WebScraperAIError.noMatch }
+            let rows: [[String]] = table.rows.prefix(40).compactMap { row in
+                var values = row.values.prefix(columns.count).map { scrubAIValue($0) }
+                while values.count < columns.count { values.append("") }
+                return values.contains { !$0.isEmpty } ? values : nil
+            }
+            return AITableResult(columns: columns, rows: rows)
+        }
+        #endif
+        throw WebScraperAIError.unavailable(availability.reason)
+    }
+
+    /// Same contact redaction as the search reports.
+    private static func scrubAIValue(_ value: String) -> String {
+        var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = text.replacingOccurrences(of: #"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}"#, with: "[contact omitted]", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?:\+?\d[\s().-]*){8,}"#, with: "[contact omitted]", options: .regularExpression)
+        return String(text.prefix(1000))
+    }
+}
+
+enum WebScraperAIError: LocalizedError {
+    case unavailable(String)
+    case noMatch
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let reason): return reason
+        case .noMatch: return "The model found no column on this page that matches the request. Rephrase it or use Pick column."
+        }
+    }
 }
