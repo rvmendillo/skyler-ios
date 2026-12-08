@@ -5,6 +5,7 @@ on:
     branches:
       - reyscrape-v3
       - claude/reyscrape-3.3
+      - claude/reyscrape-ai
     paths:
       - 'ReyScrape3/**'
       - '.github/workflows/reyscrape-v3.yml'
@@ -110,6 +111,8 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
