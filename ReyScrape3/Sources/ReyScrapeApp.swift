@@ -1256,7 +1256,7 @@ struct SearchScreen: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("UNIFIED RESEARCH STUDIO").font(.caption.bold()).tracking(1.5).foregroundStyle(.indigo)
             Text("One name. Many public sources. One evidence report.").font(.title2.bold())
-            Text("3.4 combines public-source intelligence with the original visual WebScraper engine, so discovery and structured extraction live in one app.").font(.subheadline).foregroundStyle(.secondary)
+            Text("3.5 combines public-source intelligence with the original visual WebScraper engine, so discovery and structured extraction live in one app.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
@@ -1562,6 +1562,7 @@ struct SettingsScreen: View {
                     Text("The browser uses an ephemeral data store. Visual picking and extraction run locally inside the loaded page. Multi-page static extraction uses normal HTTP requests and stops on blocks or challenges.").font(.caption).foregroundStyle(.secondary)
                 }
 
+                LocalModelsSection(models: LocalModelManager.shared)
                 Section("Network behavior") {
                     LabeledContent("API keys", value: "None required")
                     LabeledContent("Rate limits", value: "Retry once, then report")
@@ -1570,7 +1571,7 @@ struct SettingsScreen: View {
                     Text("All provider automation is best-effort. A provider can rate-limit, change its HTML/API, return a challenge or block the request; ReyScrape marks that source paused rather than evading it.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("About") {
-                    LabeledContent("Version", value: "3.4 Unified Web · AI")
+                    LabeledContent("Version", value: "3.5 Unified Web · AI")
                     LabeledContent("Sources", value: "\(SourceKind.allCases.count)")
                     Text("ReyScrape is a local research and evidence-compilation tool. Public search results and source-provided claims can be incomplete, stale or belong to different people with the same name.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -2163,6 +2164,8 @@ let scraperFilterPresets: [(String, String)] = [
 
 struct WebScraperScreen: View {
     @ObservedObject var store: WebScraperStore
+    // Re-render the AI card when a model is installed, removed or selected.
+    @ObservedObject private var models = LocalModelManager.shared
 
     var body: some View {
         NavigationStack {
@@ -2266,7 +2269,7 @@ struct WebScraperScreen: View {
                 .font(.caption.bold())
                 .disabled(!availability.available || store.aiWorking || store.loading)
                 Text(availability.available
-                     ? "Runs on this device with Apple Intelligence. No API key, nothing sent to a server. “Pick columns” uses the model only to choose columns; values come from the page. “Read page” values come from the model; check them."
+                     ? "Runs on this device with \(OnDeviceAI.engineName). No API key, nothing sent to a server. “Pick columns” uses the model only to choose columns; values come from the page. “Read page” values come from the model; check them."
                      : availability.reason)
                     .font(.caption2).foregroundStyle(.secondary)
             }
@@ -2674,8 +2677,20 @@ struct AIPageTable {
 }
 #endif
 
+@MainActor
 enum OnDeviceAI {
+    /// Engine in use: an installed local model when one is selected, else Apple Intelligence.
+    static var engineName: String { LocalModelManager.shared.activeModel?.name ?? "Apple Intelligence" }
+
     static var availability: (available: Bool, reason: String) {
+        let local = LocalModelManager.shared
+        if !local.activeModelID.isEmpty {
+            return local.installed.contains(local.activeModelID) ? (true, "") : (false, LocalModelError.notInstalled.localizedDescription)
+        }
+        return appleAvailability
+    }
+
+    static var appleAvailability: (available: Bool, reason: String) {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *) {
             switch SystemLanguageModel.default.availability {
@@ -2683,74 +2698,116 @@ enum OnDeviceAI {
                 return (true, "")
             case .unavailable(let reason):
                 switch reason {
-                case .deviceNotEligible: return (false, "AI scraping needs a device that supports Apple Intelligence.")
-                case .appleIntelligenceNotEnabled: return (false, "Turn on Apple Intelligence in Settings to use AI scraping.")
-                case .modelNotReady: return (false, "The on-device model is still downloading. Try again later.")
-                @unknown default: return (false, "The on-device model is not available right now.")
+                case .deviceNotEligible: return (false, "This device does not support Apple Intelligence. Install an on-device model in Settings to use AI scraping.")
+                case .appleIntelligenceNotEnabled: return (false, "Turn on Apple Intelligence, or install an on-device model in Settings, to use AI scraping.")
+                case .modelNotReady: return (false, "Apple Intelligence is still downloading its model. Try again later, or install an on-device model in Settings.")
+                @unknown default: return (false, "Apple Intelligence is not available right now. Install an on-device model in Settings to use AI scraping.")
                 }
             }
         }
         #endif
-        return (false, "AI scraping needs iOS 26 with Apple Intelligence.")
+        return (false, "Install an on-device model in Settings to use AI scraping (Apple Intelligence needs iOS 26).")
     }
 
     static let filters: Set<String> = ["number", "date", "lower", "upper"]
 
+    private struct Choice: Decodable { var name: String; var candidate: Int; var filter: String? }
+    private struct Plan: Decodable { var list: Int; var columns: [Choice] }
+    private struct Table: Decodable { var columns: [String]; var rows: [[String]] }
+
+    private static let planInstructions = "You map a user's data request onto columns that a web scraper already found on a page. Choose the one list whose items the user wants, then for each thing the user asked for choose the candidate column whose sample values match it. Use only candidates that exist. Skip anything with no matching candidate."
+    private static let readInstructions = "You extract a table from web page text. Copy values exactly as written in the text. Never invent values; leave a cell empty when the text does not say. Do not include email addresses, phone numbers or home addresses."
+
     static func planColumns(request: String, context: AIPageContext) async throws -> AIColumnPlanResult {
-        #if canImport(FoundationModels)
-        if #available(iOS 26.0, *) {
-            var outline = "Page: \(context.title)\n"
-            for (listIndex, list) in context.lists.prefix(4).enumerated() {
-                outline += "List \(listIndex) (\(list.count) items):\n"
-                for (fieldIndex, field) in list.fields.prefix(16).enumerated() {
-                    let samples = field.samples.prefix(3).map { "\"\($0)\"" }.joined(separator: ", ")
-                    outline += "  \(fieldIndex). \(field.name) [\(field.kind)]: \(samples)\n"
-                }
+        var outline = "Page: \(context.title)\n"
+        for (listIndex, list) in context.lists.prefix(4).enumerated() {
+            outline += "List \(listIndex) (\(list.count) items):\n"
+            for (fieldIndex, field) in list.fields.prefix(16).enumerated() {
+                let samples = field.samples.prefix(3).map { "\"\($0)\"" }.joined(separator: ", ")
+                outline += "  \(fieldIndex). \(field.name) [\(field.kind)]: \(samples)\n"
             }
-            let session = LanguageModelSession(instructions: "You map a user's data request onto columns that a web scraper already found on a page. Choose the one list whose items the user wants, then for each thing the user asked for choose the candidate column whose sample values match it. Use only candidates that exist. Skip anything with no matching candidate.")
-            let response = try await session.respond(to: "User wants: \(request)\n\n\(outline)", generating: AIScrapePlan.self)
-            let plan = response.content
-            guard context.lists.indices.contains(plan.list) else { throw WebScraperAIError.noMatch }
-            let list = context.lists[plan.list]
-            var used = Set<String>()
-            var fields: [ScrapeField] = []
-            for choice in plan.columns.prefix(12) where list.fields.indices.contains(choice.candidate) {
-                let candidate = list.fields[choice.candidate]
-                var name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if name.isEmpty { name = candidate.name }
-                var unique = name
-                var n = 2
-                while used.contains(unique) { unique = "\(name) \(n)"; n += 1 }
-                used.insert(unique)
-                let filter = choice.filter.lowercased().trimmingCharacters(in: .whitespaces)
-                let selector = filters.contains(filter) && candidate.kind == "text" ? candidate.selector + " | " + filter : candidate.selector
-                let kind = ScrapeFieldKind(rawValue: candidate.kind.capitalized) ?? .text
-                fields.append(ScrapeField(name: unique, selector: selector, kind: kind, attribute: candidate.attribute ?? "", multiple: candidate.multiple ?? false))
-            }
-            guard !fields.isEmpty else { throw WebScraperAIError.noMatch }
-            return AIColumnPlanResult(rowSelector: list.rowSelector, fields: fields)
         }
-        #endif
-        throw WebScraperAIError.unavailable(availability.reason)
+        let prompt = "User wants: \(request)\n\n\(outline)"
+        let plan: Plan
+        if !LocalModelManager.shared.activeModelID.isEmpty {
+            let answer = try await LocalModelManager.shared.generate(
+                instructions: planInstructions,
+                prompt: prompt + "\nAnswer with JSON only, in this shape: {\"list\": 0, \"columns\": [{\"name\": \"Price\", \"candidate\": 2, \"filter\": \"none\"}]}. filter is one of none, number, date, lower, upper.")
+            plan = try decodeJSON(Plan.self, from: answer)
+        } else {
+            plan = try await applePlan(prompt: prompt)
+        }
+        guard context.lists.indices.contains(plan.list) else { throw WebScraperAIError.noMatch }
+        let list = context.lists[plan.list]
+        var used = Set<String>()
+        var fields: [ScrapeField] = []
+        for choice in plan.columns.prefix(12) where list.fields.indices.contains(choice.candidate) {
+            let candidate = list.fields[choice.candidate]
+            var name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { name = candidate.name }
+            var unique = name
+            var n = 2
+            while used.contains(unique) { unique = "\(name) \(n)"; n += 1 }
+            used.insert(unique)
+            let filter = (choice.filter ?? "").lowercased().trimmingCharacters(in: .whitespaces)
+            let selector = filters.contains(filter) && candidate.kind == "text" ? candidate.selector + " | " + filter : candidate.selector
+            let kind = ScrapeFieldKind(rawValue: candidate.kind.capitalized) ?? .text
+            fields.append(ScrapeField(name: unique, selector: selector, kind: kind, attribute: candidate.attribute ?? "", multiple: candidate.multiple ?? false))
+        }
+        guard !fields.isEmpty else { throw WebScraperAIError.noMatch }
+        return AIColumnPlanResult(rowSelector: list.rowSelector, fields: fields)
     }
 
     static func readTable(request: String, pageText: String) async throws -> AITableResult {
+        let prompt = "Extract: \(request)\n\nPage text:\n\(pageText)"
+        let table: Table
+        if !LocalModelManager.shared.activeModelID.isEmpty {
+            // Small local models have short context windows: keep the text shorter.
+            let short = "Extract: \(request)\n\nPage text:\n\(pageText.prefix(3500))"
+            let answer = try await LocalModelManager.shared.generate(
+                instructions: readInstructions,
+                prompt: short + "\nAnswer with JSON only, in this shape: {\"columns\": [\"Name\", \"Price\"], \"rows\": [[\"…\", \"…\"]]}. At most 40 rows.")
+            table = try decodeJSON(Table.self, from: answer)
+        } else {
+            table = try await appleTable(prompt: prompt)
+        }
+        let columns = table.columns.prefix(8).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !columns.isEmpty else { throw WebScraperAIError.noMatch }
+        let rows: [[String]] = table.rows.prefix(40).compactMap { row in
+            var values = row.prefix(columns.count).map { scrubAIValue($0) }
+            while values.count < columns.count { values.append("") }
+            return values.contains { !$0.isEmpty } ? values : nil
+        }
+        return AITableResult(columns: columns, rows: rows)
+    }
+
+    private static func applePlan(prompt: String) async throws -> Plan {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *) {
-            let session = LanguageModelSession(instructions: "You extract a table from web page text. Copy values exactly as written in the text. Never invent values; leave a cell empty when the text does not say. Do not include email addresses, phone numbers or home addresses.")
-            let response = try await session.respond(to: "Extract: \(request)\n\nPage text:\n\(pageText)", generating: AIPageTable.self)
-            let table = response.content
-            let columns = table.columns.prefix(8).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            guard !columns.isEmpty else { throw WebScraperAIError.noMatch }
-            let rows: [[String]] = table.rows.prefix(40).compactMap { row in
-                var values = row.values.prefix(columns.count).map { scrubAIValue($0) }
-                while values.count < columns.count { values.append("") }
-                return values.contains { !$0.isEmpty } ? values : nil
-            }
-            return AITableResult(columns: columns, rows: rows)
+            let session = LanguageModelSession(instructions: planInstructions)
+            let content = try await session.respond(to: prompt, generating: AIScrapePlan.self).content
+            return Plan(list: content.list, columns: content.columns.map { Choice(name: $0.name, candidate: $0.candidate, filter: $0.filter) })
         }
         #endif
-        throw WebScraperAIError.unavailable(availability.reason)
+        throw WebScraperAIError.unavailable(appleAvailability.reason)
+    }
+
+    private static func appleTable(prompt: String) async throws -> Table {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *) {
+            let session = LanguageModelSession(instructions: readInstructions)
+            let content = try await session.respond(to: prompt, generating: AIPageTable.self).content
+            return Table(columns: content.columns, rows: content.rows.map(\.values))
+        }
+        #endif
+        throw WebScraperAIError.unavailable(appleAvailability.reason)
+    }
+
+    /// Local models answer in text: take the outermost JSON object.
+    private static func decodeJSON<T: Decodable>(_ type: T.Type, from answer: String) throws -> T {
+        guard let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
+              let data = String(answer[start...end]).data(using: .utf8) else { throw WebScraperAIError.badAnswer }
+        do { return try JSONDecoder().decode(T.self, from: data) } catch { throw WebScraperAIError.badAnswer }
     }
 
     /// Same contact redaction as the search reports.
@@ -2765,10 +2822,63 @@ enum OnDeviceAI {
 enum WebScraperAIError: LocalizedError {
     case unavailable(String)
     case noMatch
+    case badAnswer
     var errorDescription: String? {
         switch self {
         case .unavailable(let reason): return reason
+        case .badAnswer: return "The on-device model's answer could not be read. Try again, rephrase, or use a larger model."
         case .noMatch: return "The model found no column on this page that matches the request. Rephrase it or use Pick column."
+        }
+    }
+}
+
+
+// MARK: - Settings: on-device models
+
+struct LocalModelsSection: View {
+    @ObservedObject var models: LocalModelManager
+
+    var body: some View {
+        Section {
+            Picker("AI scraping engine", selection: $models.activeModelID) {
+                Text("Apple Intelligence").tag("")
+                ForEach(LocalModelManager.catalog.filter { models.installed.contains($0.id) }) { model in
+                    Text(model.name).tag(model.id)
+                }
+            }
+            ForEach(LocalModelManager.catalog) { model in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.name).font(.subheadline.bold())
+                            Text(models.installed.contains(model.id)
+                                 ? "Installed · " + ByteCountFormatter.string(fromByteCount: models.sizes[model.id] ?? 0, countStyle: .file)
+                                 : "Download " + model.download)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if models.isInstalling(model.id) {
+                            Button("Cancel", role: .cancel) { models.cancel(model.id) }.font(.caption.bold())
+                        } else if models.installed.contains(model.id) {
+                            Button("Remove", role: .destructive) { models.remove(model.id) }.font(.caption.bold())
+                        } else {
+                            Button("Install") { models.install(model.id) }.font(.caption.bold())
+                        }
+                    }
+                    if let value = models.progress[model.id] {
+                        ProgressView(value: value) { Text("Downloading \(Int(value * 100))%").font(.caption2) }
+                    }
+                    Text(model.note).font(.caption2).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+            if let error = models.lastError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        } header: {
+            Text("On-device models")
+        } footer: {
+            Text("Optional. Models download from Hugging Face only when you tap Install, run fully on this device with no API key, and are excluded from backups. Remove one to free its space\(models.totalSize > 0 ? " (" + ByteCountFormatter.string(fromByteCount: models.totalSize, countStyle: .file) + " used now)" : "").")
         }
     }
 }
