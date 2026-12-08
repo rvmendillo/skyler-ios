@@ -2,7 +2,6 @@ import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
 import WebKit
-import Security
 
 @main
 struct ReyScrapeApp: App {
@@ -236,7 +235,7 @@ struct ReportExport: Codable {
 final class SearchStore: ObservableObject {
     @Published var personName = ""
     @Published var depth: SearchDepth = .quick
-    @Published var enabledSources = Set(SourceKind.allCases)
+    @Published var enabledSources = Set(SourceKind.allCases.filter { $0 != .gitlab })
     @Published var statuses: [SourceStatus] = SourceKind.allCases.map { SourceStatus(source: $0, state: "Ready", count: 0, detail: "") }
     @Published var searchResults: [SearchResult] = []
     @Published var profiles: [PublicProfile] = []
@@ -253,9 +252,6 @@ final class SearchStore: ObservableObject {
     @Published var sortHighConfidenceFirst = true
     @Published var authorizedImportConfirmed = false
     @Published var imports: [ImportedEvidence] = []
-    /// Optional keys, kept in the Keychain on this device only.
-    @Published var gitlabToken = SecretStore.read("gitlab.token") { didSet { SecretStore.write("gitlab.token", gitlabToken) } }
-    @Published var braveAPIKey = SecretStore.read("brave.apiKey") { didSet { SecretStore.write("brave.apiKey", braveAPIKey) } }
 
     private var searchTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
@@ -388,7 +384,7 @@ final class SearchStore: ObservableObject {
             return .cancelled
         } catch let error as SearchNetworkError {
             switch error {
-            case .needsKey: return .failed(state: "Needs key", detail: friendly(error))
+            case .unavailable: return .failed(state: "Unavailable", detail: friendly(error))
             case .blocked, .challenged: return .failed(state: "Blocked", detail: friendly(error))
             case .http: return .failed(state: "Paused", detail: friendly(error))
             }
@@ -533,25 +529,8 @@ final class SearchStore: ObservableObject {
     }
 
     private func searchGitLab(name: String, limit: Int) async throws -> [PublicProfile] {
-        let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
-        // GitLab.com requires sign-in for user search; the user supplies their own token.
-        let token = gitlabToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { throw SearchNetworkError.needsKey("GitLab user search needs a personal access token (read_user). Add one in Settings.") }
-        let url = URL(string: "https://gitlab.com/api/v4/users?search=\(q)&per_page=\(min(limit, 20))")!
-        var req = URLRequest(url: url)
-        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(token, forHTTPHeaderField: "PRIVATE-TOKEN")
-        let data = try await fetch(req)
-        guard let items = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        return items.prefix(limit).compactMap { item in
-            let candidate = clean(item["name"] as? String) ?? clean(item["username"] as? String) ?? ""
-            guard !candidate.isEmpty, namesLikelyMatch(search: name, candidate: candidate) else { return nil }
-            let username = clean(item["username"] as? String) ?? ""
-            let url = item["web_url"] as? String ?? "https://gitlab.com/\(username)"
-            let bio = scrubProfessionalText(item["bio"] as? String ?? "")
-            let org = scrubProfessionalText(item["organization"] as? String ?? "")
-            return PublicProfile(source: "GitLab", sourceURL: url, name: candidate, role: bio, organization: org, evidence: ["GitLab public user search"], note: "Possible name match; identity not confirmed.")
-        }
+        // GitLab.com now requires sign-in for user search, and ReyScrape uses no API keys.
+        throw SearchNetworkError.unavailable("GitLab.com no longer allows user search without signing in.")
     }
 
     private func searchStackOverflow(name: String, limit: Int) async throws -> [PublicProfile] {
@@ -728,17 +707,8 @@ final class SearchStore: ObservableObject {
         let variants = searchQueryVariants(name: name)
         var all: [SearchResult] = []
         var nextRank = 1
-        let braveKey = braveAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         for query in variants.prefix(depth.queryVariantLimit) {
             if Task.isCancelled { throw CancellationError() }
-            if source == .brave, !braveKey.isEmpty {
-                for item in try await searchBraveAPI(query: query, key: braveKey, count: limit) where safeResultURL(item.url) {
-                    all.append(SearchResult(source: source, title: item.title, url: item.url, snippet: item.snippet, rank: nextRank, collectedAt: item.collectedAt, identityScore: resultIdentityScore(item, searchedName: name)))
-                    nextRank += 1
-                }
-                if all.count >= limit { break }
-                continue
-            }
             let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
             let url: URL
             switch source {
@@ -773,25 +743,6 @@ final class SearchStore: ObservableObject {
             if all.count >= limit { break }
         }
         return Array(dedupeResults(all).prefix(limit))
-    }
-
-    /// Brave Search API (official, user-supplied key). https://api.search.brave.com
-    private func searchBraveAPI(query: String, key: String, count: Int) async throws -> [SearchResult] {
-        var components = URLComponents(string: "https://api.search.brave.com/res/v1/web/search")!
-        components.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "count", value: String(min(max(count, 1), 20)))]
-        var req = URLRequest(url: components.url!)
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue(key, forHTTPHeaderField: "X-Subscription-Token")
-        req.setValue(apiUserAgent, forHTTPHeaderField: "User-Agent")
-        let data = try await fetch(req)
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let web = obj["web"] as? [String: Any], let items = web["results"] as? [[String: Any]] else { return [] }
-        return items.enumerated().compactMap { index, item in
-            guard let url = item["url"] as? String else { return nil }
-            let title = stripTags(decodeEntities(item["title"] as? String ?? hostTitle(url)))
-            let snippet = scrubProfessionalText(item["description"] as? String ?? "Brave Search API result")
-            return SearchResult(source: .brave, title: title, url: url, snippet: snippet, rank: index + 1)
-        }
     }
 
     private func searchQueryVariants(name: String) -> [String] {
@@ -1471,7 +1422,7 @@ struct SearchScreen: View {
         if state == "Done" { return "checkmark.circle.fill" }
         if state == "Paused" { return "exclamationmark.triangle.fill" }
         if state == "Blocked" { return "hand.raised.fill" }
-        if state == "Needs key" { return "key.fill" }
+        if state == "Unavailable" { return "nosign" }
         if state == "Stopped" { return "stop.circle.fill" }
         if state == "Off" || state == "Max only" { return "minus.circle" }
         if state == "Searching" || state == "Reading pages" { return "arrow.triangle.2.circlepath" }
@@ -1482,7 +1433,7 @@ struct SearchScreen: View {
         if state == "Done" { return .green }
         if state == "Paused" { return .orange }
         if state == "Blocked" { return .red.opacity(0.8) }
-        if state == "Needs key" { return .yellow }
+        if state == "Unavailable" { return .secondary }
         if state == "Stopped" { return .red }
         return .secondary
     }
@@ -1607,18 +1558,9 @@ struct SettingsScreen: View {
                     Stepper("Default max pages: \(scraperStore.defaultMaxPages)", value: $scraperStore.defaultMaxPages, in: 1...10)
                     Text("The browser uses an ephemeral data store. Visual picking and extraction run locally inside the loaded page. Multi-page static extraction uses normal HTTP requests and stops on blocks or challenges.").font(.caption).foregroundStyle(.secondary)
                 }
-                Section {
-                    SecureField("GitLab personal access token", text: $store.gitlabToken)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("Brave Search API key", text: $store.braveAPIKey)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                } header: {
-                    Text("Optional API keys")
-                } footer: {
-                    Text("Stored in the Keychain on this device only and sent only to that provider. GitLab user search needs a token with read_user. With a Brave key, Brave results come from the official Search API instead of the web page.")
-                }
+
                 Section("Network behavior") {
-                    LabeledContent("API keys", value: (store.gitlabToken.isEmpty && store.braveAPIKey.isEmpty) ? "Optional, none set" : "Set in Keychain")
+                    LabeledContent("API keys", value: "None required")
                     LabeledContent("Rate limits", value: "Retry once, then report")
                     LabeledContent("Cookies", value: "Ephemeral")
                     LabeledContent("Bypass controls", value: "Never")
@@ -2382,14 +2324,14 @@ enum SearchNetworkError: LocalizedError {
     case http(Int)
     case blocked(Int)
     case challenged(String)
-    case needsKey(String)
+    case unavailable(String)
     var errorDescription: String? {
         switch self {
         case .http(let code): return "HTTP \(code)"
         case .blocked(429): return "Rate-limited by the provider (HTTP 429). Try again later."
         case .blocked(let code): return "Provider refused the request (HTTP \(code))."
         case .challenged(let name): return "\(name) answered with a bot check. ReyScrape does not bypass it."
-        case .needsKey(let message): return message
+        case .unavailable(let message): return message
         }
     }
 }
@@ -2403,26 +2345,7 @@ private func looksLikeChallenge(_ html: String) -> Bool {
     return markers.contains { sample.contains($0) }
 }
 
-/// Small Keychain wrapper for optional provider keys (this device only).
-enum SecretStore {
-    private static let service = "com.rvmendillo.reyscrape"
-    static func read(_ account: String) -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-    static func write(_ account: String, _ value: String) {
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-        SecItemDelete(base as CFDictionary)
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var add = base
-        add[kSecValueData as String] = Data(trimmed.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
-    }
-}
+
 
 private func clean(_ value: String?) -> String? {
     guard let value else { return nil }
