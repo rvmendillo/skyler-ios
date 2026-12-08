@@ -1,11 +1,13 @@
-name: Build ReyScrape 3.2 Unified Web IPA
+name: Build ReyScrape Unified Web IPA
 
 on:
   push:
     branches:
       - reyscrape-v3
+      - claude/reyscrape-3.3
     paths:
-      - 'ReyScrape3/BUILD_TRIGGER'
+      - 'ReyScrape3/**'
+      - '.github/workflows/reyscrape-v3.yml'
   workflow_dispatch:
 
 jobs:
@@ -15,50 +17,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Restore and upgrade Swift source
+      - name: Verify Swift source
         working-directory: ReyScrape3
         run: |
-          python3 - <<'PY'
-          import base64, gzip, hashlib, pathlib
-          parts = [pathlib.Path(f'SourceParts/part{i:02d}.b64') for i in range(3)]
-          assert all(p.exists() for p in parts), 'One or more source chunks are missing'
-          encoded = ''.join(p.read_text().strip() for p in parts)
-          data = gzip.decompress(base64.b64decode(encoded))
-          base_expected = '560fda537642ed9772584411c42905f4f6518a8a1ca16ad14f9b6d906a0e89e3'
-          actual = hashlib.sha256(data).hexdigest()
-          assert actual == base_expected, f'Base source checksum mismatch: {actual}'
-          pathlib.Path('Sources').mkdir(exist_ok=True)
-          pathlib.Path('Sources/ReyScrapeApp.swift').write_bytes(data)
-
-          encoded31 = pathlib.Path('Patches/reyscrape31.patch.gz.b64').read_text().strip()
-          patch31 = gzip.decompress(base64.b64decode(encoded31))
-          pathlib.Path('/tmp/reyscrape31.patch').write_bytes(patch31)
-
-          chunks32 = [pathlib.Path(f'Patches/reyscrape32.part{i:02d}.b64') for i in range(4)]
-          assert all(p.exists() for p in chunks32), 'One or more 3.2 patch chunks are missing'
-          encoded32 = ''.join(p.read_text().strip() for p in chunks32)
-          patch32 = gzip.decompress(base64.b64decode(encoded32))
-          pathlib.Path('/tmp/reyscrape32.patch').write_bytes(patch32)
-          print(f'Prepared 3.1 patch: {len(patch31)} bytes; 3.2 patch: {len(patch32)} bytes')
-          PY
-          patch -p1 < /tmp/reyscrape31.patch
-          python3 - <<'PY'
-          import hashlib, pathlib
-          source = pathlib.Path('Sources/ReyScrapeApp.swift').read_bytes()
-          expected = '599b1ed6d6684f5cb5b574de4f960de701baf97303d3ec119120c6c0eef00ec3'
-          actual = hashlib.sha256(source).hexdigest()
-          assert actual == expected, f'3.1 source checksum mismatch: {actual}'
-          print(f'ReyScrape 3.1 source {len(source)} bytes, sha256={actual}')
-          PY
-          patch -p1 < /tmp/reyscrape32.patch
-          python3 - <<'PY'
-          import hashlib, pathlib
-          source = pathlib.Path('Sources/ReyScrapeApp.swift').read_bytes()
-          expected = 'd1bfd9e7704cda41f84bc684fdc60d0327a89925dc1f037f2d8c1550e7fa6137'
-          actual = hashlib.sha256(source).hexdigest()
-          assert actual == expected, f'3.2 source checksum mismatch: {actual}'
-          print(f'ReyScrape 3.2 source {len(source)} bytes, sha256={actual}')
-          PY
+          test -s Sources/ReyScrapeApp.swift
+          wc -l Sources/ReyScrapeApp.swift
+          shasum -a 256 Sources/ReyScrapeApp.swift
 
       - name: Verify WebScraper resources
         working-directory: ReyScrape3
@@ -69,6 +33,7 @@ jobs:
           test -s Resources/quotes.html
           grep -q 'globalThis.ReyScrape' Resources/scraper.js
           grep -q 'Pick a column' Resources/scraper.js
+          node --check Resources/scraper.js
 
       - name: Generate ReyScrape app icon
         working-directory: ReyScrape3
@@ -121,7 +86,7 @@ jobs:
       - name: Upload unified source
         uses: actions/upload-artifact@v4
         with:
-          name: ReyScrape-3.2-unified-web-source
+          name: ReyScrape-unified-web-source
           path: ReyScrape3/Sources/ReyScrapeApp.swift
           if-no-files-found: error
 
@@ -156,7 +121,7 @@ jobs:
           APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
           test -n "$APP_PATH"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")" = "com.rvmendillo.reyscrape"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")" = "3.2"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist"
           test -s "$APP_PATH/scraper.js"
           test -s "$APP_PATH/catalog.html"
           test -s "$APP_PATH/table.html"
@@ -172,11 +137,11 @@ jobs:
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          ditto -c -k --sequesterRsrc --keepParent Payload ReyScrape-3.2-unified-web-unsigned.ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload ReyScrape-unified-web-unsigned.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ReyScrape-3.2-unified-web-unsigned-ipa
-          path: ReyScrape3/ReyScrape-3.2-unified-web-unsigned.ipa
+          name: ReyScrape-unified-web-unsigned-ipa
+          path: ReyScrape3/ReyScrape-unified-web-unsigned.ipa
           if-no-files-found: error

@@ -12,8 +12,8 @@ let project = Project(
             deploymentTargets: .iOS("17.0"),
             infoPlist: .extendingDefault(with: [
                 "CFBundleDisplayName": "ReyScrape",
-                "CFBundleShortVersionString": "3.2",
-                "CFBundleVersion": "320",
+                "CFBundleShortVersionString": "3.3",
+                "CFBundleVersion": "330",
                 "UILaunchScreen": [:],
                 "UIApplicationSceneManifest": [
                     "UIApplicationSupportsMultipleScenes": false
